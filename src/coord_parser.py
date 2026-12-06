@@ -50,14 +50,27 @@ def _normalize_ocr_text(text: str) -> str:
     return cleaned
 
 
-def _extract_from_text(text: str) -> Optional[Tuple[float, float, float]]:
+_REGION_LABEL_RE = re.compile(r"(?:player\s*reg[i1l]on|\breg[i1l]on\s*:)", re.IGNORECASE)
+_STREAM_CENTER_LABEL_RE = re.compile(r"(?:last\s*known|stream\s*center)", re.IGNORECASE)
+
+
+def _extract_from_text(
+    text: str,
+    min_decimals: int = 0,
+) -> Optional[Tuple[float, float, float]]:
     for pattern in (_COORD_PATTERN, _LOOSE_COORD_PATTERN):
-        m = pattern.search(text)
-        if m:
+        for m in pattern.finditer(text):
             try:
-                x = float(m.group("x").replace(" ", ""))
-                y = float(m.group("y").replace(" ", ""))
-                z = float(m.group("z").replace(" ", ""))
+                gx = m.group("x").replace(" ", "")
+                gy = m.group("y").replace(" ", "")
+                gz = m.group("z").replace(" ", "")
+                if min_decimals > 0:
+                    dec_count = ("." in gx) + ("." in gy) + ("." in gz)
+                    if dec_count < min_decimals:
+                        continue
+                x = float(gx)
+                y = float(gy)
+                z = float(gz)
                 # Reject Roblox INT32_MAX server stream center sentinel
                 if max(abs(x), abs(y), abs(z)) >= INT32_MAX_SENTINEL:
                     continue
@@ -69,6 +82,49 @@ def _extract_from_text(text: str) -> Optional[Tuple[float, float, float]]:
     return None
 
 
+def _extract_player_region(lines: list[str]) -> Tuple[Optional[Tuple[float, float, float]], set[int]]:
+    """
+    Locate any `Player Region:` block (and `Last Known Server Stream Center:`)
+    so its coordinates can be explicitly blacklisted and its lines skipped.
+    """
+    region_coords: Optional[Tuple[float, float, float]] = None
+    excluded_indices: set[int] = set()
+
+    for idx, line in enumerate(lines):
+        if _REGION_LABEL_RE.search(line):
+            excluded_indices.add(idx)
+            # Check same line and up to 2 following lines for the region tuple
+            window_end = min(len(lines), idx + 3)
+            window = " ".join(lines[idx:window_end])
+            after_label = _REGION_LABEL_RE.split(window, maxsplit=1)[-1]
+            before_next = _STREAM_CENTER_LABEL_RE.split(after_label, maxsplit=1)[0]
+            coords = _extract_from_text(before_next, min_decimals=0)
+            if coords is not None:
+                region_coords = coords
+            # Mark the immediately following line as excluded if it contains a coord tuple
+            if idx + 1 < len(lines) and _extract_from_text(lines[idx + 1], min_decimals=0) is not None:
+                excluded_indices.add(idx + 1)
+        elif _STREAM_CENTER_LABEL_RE.search(line):
+            excluded_indices.add(idx)
+            if idx + 1 < len(lines) and _extract_from_text(lines[idx + 1], min_decimals=0) is not None:
+                excluded_indices.add(idx + 1)
+
+    return region_coords, excluded_indices
+
+
+def _matches_region(
+    coords: Tuple[float, float, float],
+    region_coords: Optional[Tuple[float, float, float]],
+) -> bool:
+    if region_coords is None:
+        return False
+    return (
+        abs(coords[0] - region_coords[0]) < 1e-6
+        and abs(coords[1] - region_coords[1]) < 1e-6
+        and abs(coords[2] - region_coords[2]) < 1e-6
+    )
+
+
 def parse_roblox_coords(raw_text: str) -> Optional[ParsedCoord]:
     """
     Parse Roblox Player Replication Focus coordinates from OCR text.
@@ -78,6 +134,10 @@ def parse_roblox_coords(raw_text: str) -> Optional[ParsedCoord]:
       2) Full Streaming panel crop containing `Player Replication Focus:`
          followed by the coordinate line (automatically ignoring
          `Player Region` and `Last Known Server Stream Center`).
+
+    `Player Region` coordinates (which Roblox always prints as 3 integers like
+    `(x: 90, y: 18, z: -9)`) are explicitly detected and rejected so they never
+    register as player coordinates.
     """
     if not raw_text or not raw_text.strip():
         return None
@@ -85,45 +145,41 @@ def parse_roblox_coords(raw_text: str) -> Optional[ParsedCoord]:
     normalized = _normalize_ocr_text(raw_text)
     lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
 
+    region_coords, excluded_indices = _extract_player_region(lines)
+
     # Strategy 1: If the Streaming label "Replication Focus" is present,
-    # specifically parse the text immediately following it.
+    # specifically parse the text immediately following it and stop before
+    # "Player Region". If this section fails to parse on a noisy frame,
+    # return None rather than falling through to Player Region.
     for idx, line in enumerate(lines):
         low = line.lower()
         if "replication" in low and "focus" in low:
-            # Check same line first, then next 2 lines combined
             candidate_window = " ".join(lines[idx : idx + 3])
             after_focus = re.split(r"focus\s*:?", candidate_window, maxsplit=1, flags=re.IGNORECASE)[-1]
-            # Stop before "Player Region" if present
-            before_region = re.split(r"player\s*region", after_focus, maxsplit=1, flags=re.IGNORECASE)[0]
-            coords = _extract_from_text(before_region)
-            if coords is not None:
+            before_region = _REGION_LABEL_RE.split(after_focus, maxsplit=1)[0]
+            coords = _extract_from_text(before_region, min_decimals=2)
+            if coords is not None and not _matches_region(coords, region_coords):
                 return ParsedCoord(coords[0], coords[1], coords[2], raw_text.strip())
+            return None
 
-    # Strategy 2: Prefer lines that contain decimal floats (Replication Focus
-    # uses 2 decimal places like 37.51, whereas Player Region uses small integers).
-    float_candidates = []
-    any_candidates = []
-    for line in lines:
-        coords = _extract_from_text(line)
-        if coords is not None:
-            has_decimal = "." in line
-            if has_decimal:
-                float_candidates.append((coords, line))
-            else:
-                any_candidates.append((coords, line))
+    # Strategy 2: Scan non-excluded lines, requiring at least 2 decimal values
+    # (Replication Focus uses 2 decimal places on all 3 axes, whereas Player
+    # Region is always 3 bare integers with zero decimal points).
+    for idx, line in enumerate(lines):
+        if idx in excluded_indices:
+            continue
+        coords = _extract_from_text(line, min_decimals=2)
+        if coords is not None and not _matches_region(coords, region_coords):
+            return ParsedCoord(coords[0], coords[1], coords[2], line)
 
-    if float_candidates:
-        coords, line = float_candidates[0]
-        return ParsedCoord(coords[0], coords[1], coords[2], line)
-    if any_candidates:
-        coords, line = any_candidates[0]
-        return ParsedCoord(coords[0], coords[1], coords[2], line)
-
-    # Strategy 3: Whole text joined (in case OCR split x/y/z across multiple lines)
-    joined = " ".join(lines)
-    coords = _extract_from_text(joined)
-    if coords is not None:
-        return ParsedCoord(coords[0], coords[1], coords[2], joined)
+    # Strategy 3: Whole non-excluded text joined (in case OCR split x/y/z across lines),
+    # still strictly requiring decimal coordinates and rejecting Player Region matches.
+    remaining_lines = [ln for idx, ln in enumerate(lines) if idx not in excluded_indices]
+    if remaining_lines:
+        joined = " ".join(remaining_lines)
+        coords = _extract_from_text(joined, min_decimals=2)
+        if coords is not None and not _matches_region(coords, region_coords):
+            return ParsedCoord(coords[0], coords[1], coords[2], joined)
 
     return None
 
@@ -261,6 +317,23 @@ class SpikeFilter:
             self._pending_jump = None
             self._pending_count = 0
             return True, rx, ry, rz, ("ok_repaired_0" if repaired else "ok")
+
+        # Reject Roblox Streaming Player Region tuples (floor(coord / 64) integer voxel)
+        # so they can never confirm as a teleport even if OCR misreads decimals onto them.
+        if (
+            abs(x - round(x)) < 1e-6
+            and abs(y - round(y)) < 1e-6
+            and abs(z - round(z)) < 1e-6
+        ):
+            exp_rx = math.floor(self._last_accepted[0] / 64.0)
+            exp_ry = math.floor(self._last_accepted[1] / 64.0)
+            exp_rz = math.floor(self._last_accepted[2] / 64.0)
+            if (
+                abs(x - exp_rx) <= 1.0
+                and abs(y - exp_ry) <= 1.0
+                and abs(z - exp_rz) <= 1.0
+            ):
+                return False, x, y, z, "player_region_rejected"
 
         # Large jump detected: check if consistent with a pending teleport/respawn
         raw_pt = (x, y, z)
