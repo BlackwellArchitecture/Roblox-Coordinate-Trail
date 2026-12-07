@@ -20,6 +20,13 @@ _LOOSE_COORD_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Fallback when WinRT OCR drops the leading "(x:" token on wide negative coordinates,
+# e.g. "-1811.61, y: 689.79, z: -970.81)" or "1814.09, y: 689.69, z: -976.52)"
+_DROPPED_X_PATTERN = re.compile(
+    rf"(?<!\d)(?P<x>[-+]?\s*\d+\.\d+)\s*[,;.]?\s*y\s*[:;=]?\s*(?P<y>{_NUM})\s*[,;.]?\s*z\s*[:;=]?\s*(?P<z>{_NUM})",
+    re.IGNORECASE,
+)
+
 # Sentinel value Roblox shows for Last Known Server Stream Center (INT32_MAX)
 INT32_MAX_SENTINEL = 2_000_000_000.0
 
@@ -58,7 +65,8 @@ def _extract_from_text(
     text: str,
     min_decimals: int = 0,
 ) -> Optional[Tuple[float, float, float]]:
-    for pattern in (_COORD_PATTERN, _LOOSE_COORD_PATTERN):
+    patterns = (_COORD_PATTERN, _LOOSE_COORD_PATTERN, _DROPPED_X_PATTERN) if min_decimals >= 2 else (_COORD_PATTERN, _LOOSE_COORD_PATTERN)
+    for pattern in patterns:
         for m in pattern.finditer(text):
             try:
                 gx = m.group("x").replace(" ", "")
@@ -153,7 +161,7 @@ def parse_roblox_coords(raw_text: str) -> Optional[ParsedCoord]:
     # return None rather than falling through to Player Region.
     for idx, line in enumerate(lines):
         low = line.lower()
-        if "replication" in low and "focus" in low:
+        if ("replication" in low or "repl ication" in low) and "focus" in low:
             candidate_window = " ".join(lines[idx : idx + 3])
             after_focus = re.split(r"focus\s*:?", candidate_window, maxsplit=1, flags=re.IGNORECASE)[-1]
             before_region = _REGION_LABEL_RE.split(after_focus, maxsplit=1)[0]
@@ -182,6 +190,18 @@ def parse_roblox_coords(raw_text: str) -> Optional[ParsedCoord]:
             return ParsedCoord(coords[0], coords[1], coords[2], joined)
 
     return None
+
+
+def repair_sign_axis(val: float, prev: float, max_delta: float) -> Tuple[float, bool]:
+    """
+    OCR occasionally drops or hallucinates a leading '-' sign (e.g. -1527.78 -> 1527.78).
+    If negating `val` restores smooth continuity with `prev`, repair the sign.
+    """
+    if abs(val - prev) <= max_delta or val == 0.0:
+        return val, False
+    if abs(-val - prev) <= max_delta:
+        return -val, True
+    return val, False
 
 
 def repair_slashed_zero_axis(val: float, prev: float, max_delta: float) -> Tuple[float, bool]:
@@ -301,12 +321,19 @@ class SpikeFilter:
         allowed_3d = max(self.base_jitter_studs + 0.5, self.max_speed_studs_s * dt * 1.15)
 
         rx, ry, rz = x, y, z
-        repaired = False
+        repaired_sign = False
+        repaired_zero = False
+
+        rx, sx = repair_sign_axis(rx, self._last_accepted[0], allowed_axis)
+        ry, sy = repair_sign_axis(ry, self._last_accepted[1], allowed_axis)
+        rz, sz = repair_sign_axis(rz, self._last_accepted[2], allowed_axis)
+        repaired_sign = sx or sy or sz
+
         if self.repair_slashed_zero:
-            rx, fx = repair_slashed_zero_axis(x, self._last_accepted[0], allowed_axis)
-            ry, fy = repair_slashed_zero_axis(y, self._last_accepted[1], allowed_axis)
-            rz, fz = repair_slashed_zero_axis(z, self._last_accepted[2], allowed_axis)
-            repaired = fx or fy or fz
+            rx, fx = repair_slashed_zero_axis(rx, self._last_accepted[0], allowed_axis)
+            ry, fy = repair_slashed_zero_axis(ry, self._last_accepted[1], allowed_axis)
+            rz, fz = repair_slashed_zero_axis(rz, self._last_accepted[2], allowed_axis)
+            repaired_zero = fx or fy or fz
 
         pt = (rx, ry, rz)
         dist = self._dist3d(self._last_accepted, pt)
@@ -316,7 +343,13 @@ class SpikeFilter:
             self._last_time = now
             self._pending_jump = None
             self._pending_count = 0
-            return True, rx, ry, rz, ("ok_repaired_0" if repaired else "ok")
+            if repaired_sign:
+                reason = "ok_repaired_sign"
+            elif repaired_zero:
+                reason = "ok_repaired_0"
+            else:
+                reason = "ok"
+            return True, rx, ry, rz, reason
 
         # Reject Roblox Streaming Player Region tuples (floor(coord / 64) integer voxel)
         # so they can never confirm as a teleport even if OCR misreads decimals onto them.

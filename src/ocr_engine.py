@@ -75,17 +75,72 @@ class WinRTOcrBackend:
     async def _recognize_async(self, bgra: np.ndarray) -> str:
         h, w = bgra.shape[:2]
         writer = self._DataWriter()
-        writer.write_bytes(bgra.tobytes())
-        buf = writer.detach_buffer()
-        sb = self._SoftwareBitmap.create_copy_from_buffer(
-            buf,
-            self._BitmapPixelFormat.BGRA8,
-            w,
-            h,
-            self._BitmapAlphaMode.IGNORE,
-        )
-        res = await self._engine.recognize_async(sb)
-        return "\n".join(line.text for line in res.lines)
+        sb = None
+        try:
+            writer.write_bytes(bgra.tobytes())
+            buf = writer.detach_buffer()
+            sb = self._SoftwareBitmap.create_copy_from_buffer(
+                buf,
+                self._BitmapPixelFormat.BGRA8,
+                w,
+                h,
+                self._BitmapAlphaMode.IGNORE,
+            )
+            res = await self._engine.recognize_async(sb)
+            return self._reconstruct_visual_lines(res)
+        finally:
+            if sb is not None:
+                try:
+                    sb.close()
+                except Exception:
+                    pass
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _reconstruct_visual_lines(res) -> str:
+        """
+        Reconstruct lines using word bounding boxes (y-center clustering + left-to-right x sort).
+
+        WinRT OcrEngine's default `res.lines` sometimes splits wide coordinate rows like
+        `(x: -1811.61, y: 689.79, z: -970.81)` into multiple columns, placing `-970.81)`
+        several lines down after `Last Known Server Stream Center:`. Grouping by visual
+        row Y coordinate and sorting by X keeps every coordinate tuple intact on one line.
+        """
+        words = []
+        for line in res.lines:
+            for w in line.words:
+                rect = w.bounding_rect
+                words.append((rect.y + rect.height * 0.5, rect.x, rect.height, w.text))
+
+        if not words:
+            return "\n".join(line.text for line in res.lines)
+
+        heights = sorted(w[2] for w in words if w[2] > 0)
+        med_h = heights[len(heights) // 2] if heights else 16.0
+        row_tol = max(6.0, med_h * 0.65)
+
+        # Sort top-to-bottom first, then cluster into visual rows
+        words.sort(key=lambda item: item[0])
+        rows: list[list[tuple[float, float, float, str]]] = []
+        row_ys: list[float] = []
+        for item in words:
+            yc = item[0]
+            if rows and abs(yc - row_ys[-1]) <= row_tol:
+                rows[-1].append(item)
+                # Running average of row Y center
+                row_ys[-1] = sum(w[0] for w in rows[-1]) / len(rows[-1])
+            else:
+                rows.append([item])
+                row_ys.append(yc)
+
+        out_lines = []
+        for row in rows:
+            row.sort(key=lambda item: item[1])
+            out_lines.append(" ".join(w[3] for w in row))
+        return "\n".join(out_lines)
 
     def recognize(self, bgr: np.ndarray, scale: float = 2.0, mode: str = "soft_inv") -> OcrResult:
         t0 = time.perf_counter()
@@ -159,6 +214,10 @@ class OcrManager:
     def set_preference(self, preference: str) -> None:
         if preference != self._preference or self._backend is None:
             self._init_backend(preference)
+
+    def reset(self) -> None:
+        """Tear down and re-initialize the active OCR backend for recovery."""
+        self._init_backend(self._preference)
 
     @property
     def engine_name(self) -> str:

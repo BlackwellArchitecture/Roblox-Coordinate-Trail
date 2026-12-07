@@ -137,7 +137,7 @@ class RouteSession:
             if not ok:
                 removed += 1
                 continue
-            if reason == "ok_repaired_0":
+            if reason.startswith("ok_repaired"):
                 repaired += 1
             is_tp = p.is_teleport or (reason == "teleport_confirmed")
             if not cleaned:

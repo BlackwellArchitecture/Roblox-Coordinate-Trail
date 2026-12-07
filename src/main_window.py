@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -41,8 +42,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.app_logger import LOGS_DIR, AppLogger
 from src.capture_worker import CaptureWorker
 from src.config import ROUTES_DIR, AppConfig, RegionRect, load_config, save_config
+from src.window_monitor import get_primary_screen_size
 from src.hotkeys import GlobalHotkeyManager
 from src.route_store import COMPARISON_PALETTE, RouteSession
 from src.waypoint_store import (
@@ -229,8 +232,12 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._sync_ui_from_config()
 
+        # Dual session + diagnostic logger
+        self._logger = AppLogger()
+        self._logger.log_session_header(asdict(self._config), get_primary_screen_size())
+
         # Background OCR capture thread
-        self._worker = CaptureWorker(self._config, self)
+        self._worker = CaptureWorker(self._config, self, logger=self._logger)
         self._worker.coord_received.connect(self._on_coord_received)
         self._worker.telemetry_updated.connect(self._on_telemetry_updated)
         self._worker.preview_updated.connect(self._on_preview_updated)
@@ -265,6 +272,8 @@ class MainWindow(QMainWindow):
         save_persistent_waypoints(self._waypoints)
         self._hotkeys.unregister_all()
         self._worker.stop()
+        self._logger.info("session_close", "Application closing")
+        self._logger.close()
         self._minimap.close()
         super().closeEvent(event)
 
@@ -949,6 +958,26 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(filt_box)
 
+        # Diagnostic & Session Logs card
+        log_box = QGroupBox("Diagnostic & Session Logs (./logs)")
+        log_v = QVBoxLayout(log_box)
+        log_hint = QLabel(
+            "Saves a human-readable log (latest.log) and a detailed diagnostic log "
+            "(latest_diagnostic.jsonl) you can share when troubleshooting."
+        )
+        log_hint.setWordWrap(True)
+        log_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        log_v.addWidget(log_hint)
+        log_row = QHBoxLayout()
+        b_open_logs = QPushButton("Open Logs Folder")
+        b_open_logs.clicked.connect(self._open_logs_folder)
+        b_open_human = QPushButton("View Readable Log")
+        b_open_human.clicked.connect(self._open_readable_log)
+        log_row.addWidget(b_open_logs)
+        log_row.addWidget(b_open_human)
+        log_v.addLayout(log_row)
+        lay.addWidget(log_box)
+
         # Hotkeys reference card
         hk_box = QGroupBox("Global Hotkeys (Anti-Cheat Safe)")
         hk_v = QVBoxLayout(hk_box)
@@ -1071,6 +1100,7 @@ class MainWindow(QMainWindow):
         self._scanning = not self._scanning
         self._scan_btn.setChecked(self._scanning)
         self._scan_btn.setText("● Scanning" if self._scanning else "❚❚ Paused")
+        self._logger.info("toggle_scan", f"Scanning {'resumed' if self._scanning else 'paused'} by user")
         self._worker.set_recording(self._scanning)
 
     def _on_coord_received(
@@ -1168,6 +1198,11 @@ class MainWindow(QMainWindow):
             self._config.region = reg
             save_config(self._config)
             self._update_region_label()
+            self._logger.info(
+                "region_selected",
+                f"OCR region updated -> ({reg.left}, {reg.top}) {reg.width}x{reg.height} relative={reg.relative_to_roblox}",
+                data=asdict(reg),
+            )
             self._worker.update_config(self._config)
             self._worker.reset_spike_filter()
             if was_scanning:
@@ -1466,7 +1501,9 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._scrub_timer.stop()
         self._play_btn.setText("▶ Replay")
+        cleared_pts = len(self._active_route.points)
         self._active_route.clear()
+        self._logger.info("clear_route", f"Route cleared ({cleared_pts} points removed)")
         # Clear temporary waypoints while keeping persistent ("Stay") waypoints
         self._waypoints = [w for w in self._waypoints if w.persistent]
         self._rebuild_waypoints_list()
@@ -1612,6 +1649,17 @@ class MainWindow(QMainWindow):
     def _open_routes_folder(self) -> None:
         ROUTES_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(ROUTES_DIR))
+
+    def _open_logs_folder(self) -> None:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(LOGS_DIR))
+
+    def _open_readable_log(self) -> None:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        if self._logger.latest_human_path.exists():
+            os.startfile(str(self._logger.latest_human_path))
+        else:
+            os.startfile(str(LOGS_DIR))
 
     # ------------------------------------------------------------------ Playback Scrubber
 
